@@ -11,11 +11,12 @@ completion, history, and dispatch.
 | Type a command prefix | Show matching commands and their usage hints below the command field. |
 | Tab | Complete a unique match, or extend the common prefix of several matches. |
 | Tab again | Cycle the original matches in alphabetical order. |
-| Ctrl+Space | Toggle the list of all registered commands and usage hints while keeping the current draft. |
+| Commands / Ctrl+Space | Browse commands and usage hints in the focused console while keeping the current draft. |
 | Click a suggestion | Complete the current prefix and restore keyboard focus. In the full list, select a command to replace the draft. |
 | Up / Down | Browse the last 100 submitted commands; Down restores the unsent draft. |
 | Enter / Send | Execute the input. Completion itself never executes anything. |
 | `help` | Print all registered commands and their hints in the log. |
+| `help <command>` | Print usage for the command or subcommand path. |
 | `clear` | Clear the message log. |
 
 Matching is case sensitive and uses prefixes. Completion uses the text before

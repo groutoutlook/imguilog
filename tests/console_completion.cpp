@@ -44,9 +44,12 @@ public:
         ImGui::SetNextWindowSize(ImVec2(540, 260));
         ImGui::Begin("Console completion test", nullptr, ImGuiWindowFlags_NoSavedSettings);
         inputId = ImGui::GetID("##Input");
+        const auto commandsId = ImGui::GetID("Commands##consoleCommands");
         if (focus)
             ImGui::SetKeyboardFocusHere();
         console.display(&submitted);
+        if (ImGui::GetItemID() == commandsId)
+            commandsRect = {ImGui::GetItemRectMin(), ImGui::GetItemRectMax()};
         ImGui::End();
         ImGui::Render();
     }
@@ -85,7 +88,7 @@ public:
     {
         auto* state = ImGui::GetInputTextState(inputId);
         check(state != nullptr, "input state exists");
-        return state->GetText();
+        return state->TextA.Data ? state->TextA.Data : "";
     }
 
     ImGuiWindow* suggestions() const
@@ -127,7 +130,22 @@ public:
     {
         auto* window = suggestions();
         check(window != nullptr, "suggestion list visible before click");
-        const ImVec2 point(window->DC.CursorStartPos.x + 20, window->DC.CursorStartPos.y + 5);
+        click({window->DC.CursorStartPos.x + 20, window->DC.CursorStartPos.y + 5});
+    }
+
+    void clickCommands()
+    {
+        focusWindowOnly();
+        frame();
+        check(commandsRect.GetWidth() > 0, "Commands is visible before click");
+        click(commandsRect.GetCenter());
+    }
+
+    bool submitted{false};
+
+private:
+    void click(ImVec2 point)
+    {
         ImGui::GetIO().AddMousePosEvent(point.x, point.y);
         frame();
         ImGui::GetIO().AddMouseButtonEvent(0, true);
@@ -138,11 +156,9 @@ public:
         frame();
     }
 
-    bool submitted{false};
-
-private:
     ILog::ImGuiConsole console;
     ImGuiID inputId{0};
+    ImRect commandsRect{};
 };
 }
 
@@ -225,8 +241,7 @@ int main()
     ui.control(ImGuiKey_Space);
     check(ui.text() == "playback pause" && ui.suggestions() != nullptr && ui.suggestions()->Size.y < allCommandsHeight,
           "toggling browse off restores the draft and its contextual hint");
-    ui.focusButton("Commands##consoleCommands");
-    ui.key(ImGuiKey_Enter);
+    ui.clickCommands();
     check(ui.inputActive() && ui.text() == "playback pause" && executions == 1,
           "Commands restores input focus and preserves the draft without submitting it");
     check(ui.suggestions() != nullptr && ui.suggestions()->Size.y == allCommandsHeight,

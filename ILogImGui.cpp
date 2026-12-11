@@ -370,10 +370,7 @@ void ILog::ImGuiConsole::display(bool* bInteractingWithTextbox) const noexcept
 
 	static std::string command;
 	if (console_completion.focusInput)
-	{
 		ImGui::SetKeyboardFocusHere();
-		console_completion.focusInput = false;
-	}
 	const bool wasBrowsing = console_completion.browsing;
 	ImGui::SetNextItemShortcut(ImGuiMod_Ctrl | ImGuiKey_Space);
 	const bool entered = ImGui::InputTextWithHint(
@@ -384,6 +381,8 @@ void ILog::ImGuiConsole::display(bool* bInteractingWithTextbox) const noexcept
 	            ImGuiInputTextFlags_CallbackCompletion | ImGuiInputTextFlags_CallbackAlways,
 	        console_input_callback);
 	const bool inputActive = ImGui::IsItemActive();
+	if (inputActive)
+		console_completion.focusInput = false;
 	if (entered)
 		ImGui::SetKeyboardFocusHere(-1);
 	ImGui::SameLine();
@@ -427,7 +426,7 @@ void ILog::ImGuiConsole::addCommand(const CommandType& cmd) noexcept
 
 void ILog::ImGuiConsole::showHelpMessage(const std::string& input) noexcept
 {
-	const auto path = trim_start(input.substr(4));
+	const auto path = trim_start(input.substr(sizeof("help") - 1));
 	if (!path.empty())
 	{
 		if (const auto* command = find_command(path))
