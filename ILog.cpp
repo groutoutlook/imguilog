@@ -90,7 +90,7 @@ ILog::LoggerInternal::LoggerInternal() noexcept
     const CommandType help
     {
         .cmd = "help",
-        .cmdHint = "Sends a help message",
+        .cmdHint = "List commands or show usage with help <command>",
         .func = ILog::ImGuiConsole::showHelpMessage
     };
 

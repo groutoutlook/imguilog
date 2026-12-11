@@ -43,6 +43,8 @@ namespace ILog
         // Optional: return full command-line candidates for the text before the cursor.
         // Called on the UI thread; candidates are prefix-filtered by the console.
         std::function<std::vector<std::string>(const std::string&)> complete{};
+        // Optional: format usage for a command path without executing it.
+        std::function<std::string(const std::string&)> help{};
     };
 
     class MLS_PUBLIC_API LoggerInternal

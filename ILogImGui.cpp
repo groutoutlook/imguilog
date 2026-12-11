@@ -51,6 +51,15 @@ bool matches_command(const std::string& input, const std::string& name)
 	       (input.size() == name.size() || is_space(input[name.size()]));
 }
 
+const ILog::CommandType* find_command(const std::string& input)
+{
+	const ILog::CommandType* match = nullptr;
+	for (const auto& command : ILog::LoggerInternal::get().commands)
+		if (matches_command(input, command.cmd) && (!match || command.cmd.size() > match->cmd.size()))
+			match = &command;
+	return match;
+}
+
 void remember_input(ImGuiInputTextCallbackData* data)
 {
 	auto& completion = console_completion;
@@ -78,14 +87,27 @@ void replace_completion(ImGuiInputTextCallbackData* data, const std::string& can
 	remember_input(data);
 }
 
-void refresh_suggestions(ImGuiInputTextCallbackData* data)
+void refresh_suggestions()
 {
-	remember_input(data);
 	auto& completion = console_completion;
 	completion.suggestions = ILog::ImGuiConsole::getCommandSuggestions(
 	    completion.browsing ? std::string{} : completion.input.substr(0, static_cast<std::size_t>(completion.cursor)));
 	completion.selected = -1;
 	completion.cycling = false;
+}
+
+void refresh_suggestions(ImGuiInputTextCallbackData* data)
+{
+	remember_input(data);
+	refresh_suggestions();
+}
+
+void toggle_command_browser()
+{
+	auto& completion = console_completion;
+	completion.browsing = !completion.browsing;
+	refresh_suggestions();
+	completion.visible = completion.browsing || !trim_start(completion.input).empty();
 }
 
 int console_input_callback(ImGuiInputTextCallbackData* data)
@@ -182,9 +204,8 @@ int console_input_callback(ImGuiInputTextCallbackData* data)
 	}
 	else if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_Space))
 	{
-		completion.browsing = !completion.browsing;
-		refresh_suggestions(data);
-		completion.visible = completion.browsing || !trim_start(completion.input).empty();
+		remember_input(data);
+		toggle_command_browser();
 	}
 	return 0;
 }
@@ -221,10 +242,7 @@ void display_suggestions(bool inputActive)
 		if (suggestions.empty())
 		{
 			const auto prefix = trim_start(completion.input.substr(0, completion.cursor));
-			const ILog::CommandType* usage = nullptr;
-			for (const auto& command : ILog::LoggerInternal::get().commands)
-				if (matches_command(prefix, command.cmd) && (!usage || command.cmd.size() > usage->cmd.size()))
-					usage = &command;
+			const auto* usage = find_command(prefix);
 			if (completion.browsing)
 				ImGui::TextDisabled("No registered commands");
 			else
@@ -284,24 +302,17 @@ void ILog::ImGuiConsole::setLogColour(const ImVec4 colour, const LogType type) n
 }
 void ILog::ImGuiConsole::executeCommand(const std::string& cmd) noexcept
 {
-	auto& logger = LoggerInternal::get();
 	const auto input = trim_start(cmd);
 	if (input.empty())
 		return;
-	const CommandType* match = nullptr;
-	for (const auto& a : logger.commands)
-	{
-		if (matches_command(input, a.cmd) && (!match || a.cmd.size() > match->cmd.size()))
-			match = &a;
-	}
-	if (match)
+	if (const auto* match = find_command(input))
 	{
 		const auto execute = match->func;
 		if (execute)
 			execute(input);
 	}
 	else
-		addToMessageLog("Unknown command: " + input + ". Type help or press Ctrl+Space for commands.", ILOG_LOG_TYPE_WARNING);
+		addToMessageLog("Unknown command: " + input + ". Click Commands or type help to browse.", ILOG_LOG_TYPE_WARNING);
 }
 
 std::vector<ILog::CommandSuggestion> ILog::ImGuiConsole::getCommandSuggestions(const std::string& input)
@@ -367,7 +378,7 @@ void ILog::ImGuiConsole::display(bool* bInteractingWithTextbox) const noexcept
 	ImGui::SetNextItemShortcut(ImGuiMod_Ctrl | ImGuiKey_Space);
 	const bool entered = ImGui::InputTextWithHint(
 	        "##Input",
-	        "Command (Ctrl+Space to list commands)",
+	        "Command or help <command>",
 	        &command,
 	        ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackHistory |
 	            ImGuiInputTextFlags_CallbackCompletion | ImGuiInputTextFlags_CallbackAlways,
@@ -377,6 +388,9 @@ void ILog::ImGuiConsole::display(bool* bInteractingWithTextbox) const noexcept
 		ImGui::SetKeyboardFocusHere(-1);
 	ImGui::SameLine();
 	const bool sent = ImGui::Button("Send##consoleCommand");
+	ImGui::SameLine();
+	const bool browse = ImGui::Button("Commands##consoleCommands");
+	ImGui::SetItemTooltip("Browse commands (Ctrl+Space). Tab completes and Enter runs the command.");
 	if (entered || sent)
 	{
 		remember_command(command);
@@ -387,8 +401,16 @@ void ILog::ImGuiConsole::display(bool* bInteractingWithTextbox) const noexcept
 		if (bInteractingWithTextbox != nullptr)
 			*bInteractingWithTextbox = true;
 	}
-	else if (console_completion.visible)
-		display_suggestions(inputActive);
+	else
+	{
+		if (browse)
+		{
+			toggle_command_browser();
+			console_completion.focusInput = true;
+		}
+		if (console_completion.visible)
+			display_suggestions(inputActive || console_completion.focusInput);
+	}
 	if ((!wasBrowsing && console_completion.browsing) || ImGui::GetScrollY() >= ImGui::GetScrollMaxY())
 		ImGui::SetScrollHereY(1.0f);
 }
@@ -403,8 +425,18 @@ void ILog::ImGuiConsole::addCommand(const CommandType& cmd) noexcept
 	LoggerInternal::get().commands.emplace_back(cmd);
 }
 
-void ILog::ImGuiConsole::showHelpMessage(const std::string&) noexcept
+void ILog::ImGuiConsole::showHelpMessage(const std::string& input) noexcept
 {
+	const auto path = trim_start(input.substr(4));
+	if (!path.empty())
+	{
+		if (const auto* command = find_command(path))
+			addToMessageLog(command->help ? command->help(path) : command->cmdHint, ILOG_LOG_TYPE_MESSAGE);
+		else
+			addToMessageLog("No help for " + path + ". Type help to list commands.", ILOG_LOG_TYPE_WARNING);
+		return;
+	}
+	addToMessageLog("Click Commands to browse. Type help followed by a command for usage.", ILOG_LOG_TYPE_NOTE);
 	for (const auto& a : LoggerInternal::get().commands)
 		addToMessageLog(std::string(a.cmd) + " - " + a.cmdHint, ILOG_LOG_TYPE_MESSAGE);
 }

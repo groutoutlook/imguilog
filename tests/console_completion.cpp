@@ -108,12 +108,12 @@ public:
         return ImGui::GetCurrentContext()->ActiveId == inputId;
     }
 
-    void focusSend()
+    void focusButton(const char* name)
     {
         auto* window = ImGui::FindWindowByName("Console completion test");
         ImGui::ClearActiveID();
         ImGui::FocusWindow(window);
-        ImGui::SetNavID(window->GetID("Send##consoleCommand"), ImGuiNavLayer_Main,
+        ImGui::SetNavID(window->GetID(name), ImGuiNavLayer_Main,
                        window->NavRootFocusScopeId, ImRect());
         frame();
     }
@@ -152,6 +152,7 @@ int main()
     int executions = 0;
     int providerCalls = 0;
     std::string executed;
+    std::string helpPath;
     const auto execute = [&](const std::string& line) { ++executions; executed = line; };
     // Existing three-field aggregate registration must remain source compatible.
     ImGuiConsole::addCommand({"playback", "playback play|pause", execute});
@@ -163,6 +164,10 @@ int main()
             check(prefix.rfind("view ", 0) == 0, "provider receives full prefix");
             return std::vector<std::string>{"view controls", "view console", "view controls",
                                              "view fonts", "viewing", "playback play"};
+        },
+        [&](const std::string& path) {
+            helpPath = path;
+            return "view console [show|hide|toggle]";
         }});
     const std::string longCandidate = "long " + std::string(400, 'x');
     ImGuiConsole::addCommand({"long", "long <value>", execute,
@@ -192,6 +197,11 @@ int main()
     check(ILog::LoggerInternal::get().messageLog.back().second == ILOG_LOG_TYPE_WARNING, "unknown command is reported");
     ImGuiConsole::executeCommand(" \t ");
     check(executions == 1, "blank command is ignored");
+    ImGuiConsole::executeCommand("help view console");
+    check(helpPath == "view console" && executions == 1, "help receives the subcommand path without executing it");
+    check(ILog::LoggerInternal::get().messageLog.back().first == "view console [show|hide|toggle]", "help prints usage");
+    ImGuiConsole::executeCommand("help playback");
+    check(ILog::LoggerInternal::get().messageLog.back().first == "playback play|pause", "help falls back to the command hint");
     ILog::LoggerInternal::get().messageLog.clear();
 
     ConsoleHarness ui;
@@ -206,7 +216,7 @@ int main()
     check(ui.suggestions() == nullptr, "Ctrl+Space closes command discovery on empty input");
 
     ui.type("playback pause");
-    ui.focusSend();
+    ui.focusButton("Send##consoleCommand");
     ui.control(ImGuiKey_Space);
     check(executions == 1, "Ctrl+Space never activates a navigation-focused Send button");
     check(ui.inputActive() && ui.text() == "playback pause", "Ctrl+Space restores input focus without changing its draft");
@@ -215,6 +225,12 @@ int main()
     ui.control(ImGuiKey_Space);
     check(ui.text() == "playback pause" && ui.suggestions() != nullptr && ui.suggestions()->Size.y < allCommandsHeight,
           "toggling browse off restores the draft and its contextual hint");
+    ui.focusButton("Commands##consoleCommands");
+    ui.key(ImGuiKey_Enter);
+    check(ui.inputActive() && ui.text() == "playback pause" && executions == 1,
+          "Commands restores input focus and preserves the draft without submitting it");
+    check(ui.suggestions() != nullptr && ui.suggestions()->Size.y == allCommandsHeight,
+          "Commands opens the same browser as Ctrl+Space");
     ui.replace("");
 
     ui.control(ImGuiKey_Space);
