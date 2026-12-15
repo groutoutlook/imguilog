@@ -28,6 +28,36 @@ rows below it. Editing the draft or pressing Tab returns to prefix completion.
 Ctrl+Space is registered as an ImGui input shortcut so it also works when the
 console window or Send button has keyboard focus. It cannot activate Send.
 
+## Readline editing
+
+Applications can opt in when drawing the console inside their own ImGui window.
+
+```cpp
+console.display({.readline = true, .focusPrompt = focusRequested}, nullptr);
+```
+
+Pass `focusPrompt` on the frame you open or refocus the console. Enter returns
+focus to the prompt after submitting. Applications can read
+`ImGuiConsole::readlineShortcuts()` to show the same bindings in their help UI.
+
+| Keys | Action |
+| --- | --- |
+| Alt+B / Alt+Left | Move backward one word. |
+| Alt+F / Alt+Right | Move forward one word. |
+| Alt+D | Cut the next word. |
+| Alt+Backspace / Ctrl+W | Cut the previous word. |
+| Ctrl+A / Ctrl+E | Move to the start or end of the line. |
+| Ctrl+B / Ctrl+F | Move left or right one UTF-8 code point. |
+| Ctrl+H / Ctrl+D | Delete left or right one UTF-8 code point. |
+| Ctrl+U / Ctrl+K | Cut to the start or end of the line. |
+| Ctrl+Y | Insert the most recent Readline cut. |
+| Ctrl+P / Ctrl+N | Recall the previous or next command. |
+| Ctrl+R | Search history backward. Press again for an older match. |
+
+During search, type part of a command, then press Right to edit the match or
+Enter to run it. Ctrl+G or Escape restores the draft. The editor keeps ImGui's
+selection, clipboard, Ctrl+Z undo, and Ctrl+Shift+Z redo.
+
 ## Existing registrations
 
 Three-field registrations continue to work:
@@ -169,6 +199,9 @@ and draft restoration, cursor-aware replacement, and string growth. It verifies
 that Ctrl+Space toggles the full list with or without a draft, including from
 Send. A 540×260 window with 300 log entries verifies that the list follows
 the log and that mouse selection works there.
+The Readline checks cover word movement and cuts, yank, UTF-8 and AltGr input,
+native undo and clipboard shortcuts, focus after submission, and history search
+with both accepted and cancelled results.
 
 With ImGui and GLFW available to CMake, configure a separate build.
 

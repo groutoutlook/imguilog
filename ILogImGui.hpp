@@ -4,12 +4,27 @@
 #if __has_include(<imgui.h>)
 #include "imgui.h"
 
+#define ILOG_IMGUI_CONSOLE_OPTIONS 1
+
 namespace ILog
 {
     struct CommandSuggestion
     {
         std::string command;
         std::string hint;
+    };
+
+    struct ConsoleOptions
+    {
+        bool readline{false};
+        // Request focus for this display call. Invoke from the focused console window.
+        bool focusPrompt{false};
+    };
+
+    struct ConsoleShortcut
+    {
+        const char* keys;
+        const char* description;
     };
 
     // UntitledImGuiFramework Event Safety - Any time
@@ -20,6 +35,7 @@ namespace ILog
         void displayFull(bool& bOpen, bool* bInteractingWithTextbox = nullptr) const noexcept;
         // UntitledImGuiFramework Event Safety - Any time
         void display(bool* bInteractingWithTextbox = nullptr) const noexcept;
+        void display(ConsoleOptions options, bool* bInteractingWithTextbox) const noexcept;
 
         // UntitledImGuiFramework Event Safety - Any time
         static void addToMessageLog(const std::string& msg, LogType type) noexcept;
@@ -32,6 +48,7 @@ namespace ILog
         // Input is the command line up to the cursor, not necessarily the whole buffer.
         // Does not execute commands or require an ImGui context.
         static std::vector<CommandSuggestion> getCommandSuggestions(const std::string& input);
+        static std::vector<ConsoleShortcut> readlineShortcuts();
 
         // UntitledImGuiFramework Event Safety - Any time
         void setLogColour(ImVec4 colour, LogType type) noexcept;

@@ -1,8 +1,11 @@
 #include "ILogImGui.hpp"
 #ifdef ILOG_IMGUI
 #	include "utils/imgui_stdlib.h"
+#	include <imgui_internal.h>
 #	include <algorithm>
 #	include <cctype>
+#	include <span>
+#	include <string_view>
 #	include <vector>
 
 namespace
@@ -33,6 +36,72 @@ struct ConsoleCompletion
 };
 
 ConsoleCompletion console_completion;
+
+enum class PromptAction
+{
+	none, line_start, line_end, char_left, char_right, word_left, word_right,
+	delete_left, delete_right, kill_start, kill_end, kill_left_word, kill_right_word, yank,
+	older, newer, search, accept_search, cancel_search
+};
+
+struct PromptBinding
+{
+	ImGuiKeyChord chord;
+	PromptAction action;
+	ILog::ConsoleShortcut help;
+	ImGuiKeyChord alias{0};
+	ImGuiInputFlags flags{ImGuiInputFlags_Repeat};
+};
+
+constexpr PromptBinding searchOlder{
+	ImGuiMod_Ctrl | ImGuiKey_R, PromptAction::search, {"Ctrl+R", "Search history backward or cycle older matches"},
+	0, ImGuiInputFlags_None};
+
+constexpr PromptBinding editBindings[]{
+	{ImGuiMod_Ctrl | ImGuiKey_A, PromptAction::line_start, {"Ctrl+A", "Move to the start of the line"}},
+	{ImGuiMod_Ctrl | ImGuiKey_E, PromptAction::line_end, {"Ctrl+E", "Move to the end of the line"}},
+	{ImGuiMod_Ctrl | ImGuiKey_B, PromptAction::char_left, {"Ctrl+B", "Move left one character"}},
+	{ImGuiMod_Ctrl | ImGuiKey_F, PromptAction::char_right, {"Ctrl+F", "Move right one character"}},
+	{ImGuiMod_Alt | ImGuiKey_B, PromptAction::word_left, {"Alt+B / Alt+Left", "Move backward one word"}, ImGuiMod_Alt | ImGuiKey_LeftArrow},
+	{ImGuiMod_Alt | ImGuiKey_F, PromptAction::word_right, {"Alt+F / Alt+Right", "Move forward one word"}, ImGuiMod_Alt | ImGuiKey_RightArrow},
+	{ImGuiMod_Ctrl | ImGuiKey_H, PromptAction::delete_left, {"Ctrl+H", "Delete the character on the left"}},
+	{ImGuiMod_Ctrl | ImGuiKey_D, PromptAction::delete_right, {"Ctrl+D", "Delete the character on the right"}},
+	{ImGuiMod_Ctrl | ImGuiKey_U, PromptAction::kill_start, {"Ctrl+U", "Cut to the start of the line"}},
+	{ImGuiMod_Ctrl | ImGuiKey_K, PromptAction::kill_end, {"Ctrl+K", "Cut to the end of the line"}},
+	{ImGuiMod_Alt | ImGuiKey_Backspace, PromptAction::kill_left_word, {"Alt+Backspace / Ctrl+W", "Cut the previous word"}, ImGuiMod_Ctrl | ImGuiKey_W},
+	{ImGuiMod_Alt | ImGuiKey_D, PromptAction::kill_right_word, {"Alt+D", "Cut the next word"}},
+	{ImGuiMod_Ctrl | ImGuiKey_Y, PromptAction::yank, {"Ctrl+Y", "Insert the last Readline cut"}, 0, ImGuiInputFlags_None},
+	{ImGuiMod_Ctrl | ImGuiKey_P, PromptAction::older, {"Ctrl+P", "Recall the previous command"}},
+	{ImGuiMod_Ctrl | ImGuiKey_N, PromptAction::newer, {"Ctrl+N", "Recall the next command"}},
+	searchOlder,
+};
+
+constexpr PromptBinding searchBindings[]{
+	searchOlder,
+	{ImGuiMod_Ctrl | ImGuiKey_G, PromptAction::cancel_search, {"Ctrl+G / Esc", "Cancel history search and restore the draft"},
+	 ImGuiKey_Escape, ImGuiInputFlags_None},
+	{ImGuiKey_RightArrow, PromptAction::accept_search, {"Right", "Load the history search match for editing"}, 0, ImGuiInputFlags_None},
+};
+
+struct PromptInput
+{
+	PromptAction action{PromptAction::none};
+	ImGuiKey key{ImGuiKey_None};
+};
+
+struct HistorySearch
+{
+	bool active{false};
+	std::string draft;
+	std::string query;
+	int cursor{0};
+	int selectionStart{0};
+	int selectionEnd{0};
+	std::size_t match{std::string::npos};
+};
+
+HistorySearch history_search;
+std::string killed_text;
 
 bool is_space(char character)
 {
@@ -110,8 +179,190 @@ void toggle_command_browser()
 	completion.visible = completion.browsing || !trim_start(completion.input).empty();
 }
 
+PromptInput prompt_input(ImGuiID input)
+{
+	if (ImGui::GetActiveID() != input || !ImGui::IsWindowFocused() ||
+	    ImGui::GetIO().AppFocusLost || ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup))
+		return {};
+
+	const auto bindings = history_search.active ? std::span<const PromptBinding>{searchBindings} : std::span<const PromptBinding>{editBindings};
+	for (const auto& binding : bindings)
+		for (const auto chord : {binding.chord, binding.alias})
+			if (chord && ImGui::IsKeyChordPressed(chord, binding.flags, input))
+				return {binding.action, static_cast<ImGuiKey>(chord & ~ImGuiMod_Mask_)};
+	return {};
+}
+
+void set_cursor(ImGuiInputTextCallbackData* data, int position)
+{
+	data->CursorPos = data->SelectionStart = data->SelectionEnd = position;
+}
+
+void replace_line(ImGuiInputTextCallbackData* data, const std::string& text)
+{
+	data->DeleteChars(0, data->BufTextLen);
+	data->InsertChars(0, text.c_str());
+	set_cursor(data, data->BufTextLen);
+}
+
+bool is_utf8_continuation(char value)
+{
+	return (static_cast<unsigned char>(value) & 0xc0) == 0x80;
+}
+
+void edit_prompt(ImGuiInputTextCallbackData* data, PromptAction action)
+{
+	const std::string_view text(data->Buf, static_cast<std::size_t>(data->BufTextLen));
+	const int cursor = data->CursorPos;
+	const int selectionStart = std::min(data->SelectionStart, data->SelectionEnd);
+	const int selectionEnd = std::max(data->SelectionStart, data->SelectionEnd);
+	const bool selected = selectionStart != selectionEnd;
+	int previous = std::max(0, cursor - 1);
+	while (previous > 0 && is_utf8_continuation(text[previous])) --previous;
+	int next = std::min(cursor + 1, data->BufTextLen);
+	while (next < data->BufTextLen && is_utf8_continuation(text[next])) ++next;
+	const auto word_left = [&] {
+		int position = cursor;
+		while (position > 0 && is_space(text[position - 1])) --position;
+		while (position > 0 && !is_space(text[position - 1])) --position;
+		return position;
+	};
+	const auto word_right = [&] {
+		int position = cursor;
+		while (position < data->BufTextLen && is_space(text[position])) ++position;
+		while (position < data->BufTextLen && !is_space(text[position])) ++position;
+		return position;
+	};
+	const auto kill = [&](int first, int last) {
+		if (selected)
+		{
+			first = selectionStart;
+			last = selectionEnd;
+		}
+		if (first == last) return;
+		killed_text.assign(text.substr(first, last - first));
+		data->DeleteChars(first, last - first);
+	};
+	switch (action)
+	{
+		case PromptAction::line_start: set_cursor(data, 0); break;
+		case PromptAction::line_end: set_cursor(data, data->BufTextLen); break;
+		case PromptAction::char_left: set_cursor(data, selected ? selectionStart : previous); break;
+		case PromptAction::char_right: set_cursor(data, selected ? selectionEnd : next); break;
+		case PromptAction::word_left: set_cursor(data, word_left()); break;
+		case PromptAction::word_right: set_cursor(data, word_right()); break;
+		case PromptAction::delete_left:
+			data->DeleteChars(selected ? selectionStart : previous, selected ? selectionEnd - selectionStart : cursor - previous);
+			break;
+		case PromptAction::delete_right:
+			data->DeleteChars(selected ? selectionStart : cursor, selected ? selectionEnd - selectionStart : next - cursor);
+			break;
+		case PromptAction::kill_start: kill(0, cursor); break;
+		case PromptAction::kill_end: kill(cursor, data->BufTextLen); break;
+		case PromptAction::kill_left_word: kill(word_left(), cursor); break;
+		case PromptAction::kill_right_word: kill(cursor, word_right()); break;
+		case PromptAction::yank:
+			if (!killed_text.empty())
+			{
+				const int position = selected ? selectionStart : cursor;
+				if (selected) data->DeleteChars(selectionStart, selectionEnd - selectionStart);
+				data->InsertChars(position, killed_text.c_str());
+				set_cursor(data, position + static_cast<int>(killed_text.size()));
+			}
+			break;
+		default: break;
+	}
+}
+
+bool update_history_search(ImGuiInputTextCallbackData* data, PromptAction action)
+{
+	auto& search = history_search;
+	auto& history = console_command_history;
+	switch (action)
+	{
+		case PromptAction::search:
+			if (!search.active)
+			{
+				search.active = true;
+				search.draft.assign(data->Buf, static_cast<std::size_t>(data->BufTextLen));
+				search.cursor = data->CursorPos;
+				search.selectionStart = data->SelectionStart;
+				search.selectionEnd = data->SelectionEnd;
+				replace_line(data, {});
+			}
+			break;
+		case PromptAction::accept_search:
+			if (search.match >= history.commands.size()) return true;
+			replace_line(data, history.commands[search.match]);
+			history.position = history.commands.size();
+			history.draft.clear();
+			search = {};
+			return false;
+		case PromptAction::cancel_search:
+			replace_line(data, search.draft);
+			data->CursorPos = search.cursor;
+			data->SelectionStart = search.selectionStart;
+			data->SelectionEnd = search.selectionEnd;
+			search = {};
+			return false;
+		default:
+			if (!search.active) return false;
+			break;
+	}
+	const std::string_view query{data->Buf, static_cast<std::size_t>(data->BufTextLen)};
+	if (query == search.query && action != PromptAction::search) return true;
+	if (query != search.query)
+	{
+		search.query = query;
+		search.match = std::string::npos;
+	}
+	const auto& commands = history.commands;
+	for (std::size_t i = std::min(search.match, commands.size()); i > 0; --i)
+		if (commands[i - 1].find(query) != std::string::npos)
+		{
+			search.match = i - 1;
+			break;
+		}
+	return true;
+}
+
+void recall_command(ImGuiInputTextCallbackData* data, ImGuiKey key)
+{
+	auto& history = console_command_history;
+	const auto size = history.commands.size();
+	switch (key)
+	{
+		case ImGuiKey_UpArrow:
+			if (size == 0) return;
+			if (history.position == size)
+				history.draft.assign(data->Buf, static_cast<std::size_t>(data->BufTextLen));
+			if (history.position > 0) --history.position;
+			break;
+		case ImGuiKey_DownArrow:
+			if (history.position == size) return;
+			++history.position;
+			break;
+		default: return;
+	}
+	const auto& replacement = history.position == size ? history.draft : history.commands[history.position];
+	replace_line(data, replacement);
+	console_completion.browsing = false;
+	refresh_suggestions(data);
+	console_completion.visible = !replacement.empty();
+}
+
 int console_input_callback(ImGuiInputTextCallbackData* data)
 {
+	if (data->EventFlag == ImGuiInputTextFlags_CallbackCharFilter) return 1;
+	const auto action = *static_cast<const PromptAction*>(data->UserData);
+	if (update_history_search(data, action)) return 0;
+	switch (action)
+	{
+		case PromptAction::older: recall_command(data, ImGuiKey_UpArrow); return 0;
+		case PromptAction::newer: recall_command(data, ImGuiKey_DownArrow); return 0;
+		case PromptAction::none: break;
+		default: edit_prompt(data, action); break;
+	}
 	auto& completion = console_completion;
 	if (completion.insertPending)
 	{
@@ -174,34 +425,7 @@ int console_input_callback(ImGuiInputTextCallbackData* data)
 		completion.visible = true;
 	}
 	else if (data->EventFlag == ImGuiInputTextFlags_CallbackHistory)
-	{
-		auto& history = console_command_history;
-		if (data->EventKey == ImGuiKey_UpArrow)
-		{
-			if (history.commands.empty())
-				return 0;
-			if (history.position == history.commands.size())
-				history.draft.assign(data->Buf, static_cast<std::size_t>(data->BufTextLen));
-			if (history.position > 0)
-				--history.position;
-		}
-		else if (data->EventKey == ImGuiKey_DownArrow)
-		{
-			if (history.position == history.commands.size())
-				return 0;
-			++history.position;
-		}
-		else
-			return 0;
-		const auto& replacement = history.position == history.commands.size() ? history.draft : history.commands[history.position];
-		data->DeleteChars(0, data->BufTextLen);
-		data->InsertChars(0, replacement.c_str());
-		data->CursorPos = data->BufTextLen;
-		data->SelectionStart = data->SelectionEnd = data->CursorPos;
-		completion.browsing = false;
-		refresh_suggestions(data);
-		completion.visible = !replacement.empty();
-	}
+		recall_command(data, data->EventKey);
 	else if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_Space))
 	{
 		remember_input(data);
@@ -341,7 +565,23 @@ std::vector<ILog::CommandSuggestion> ILog::ImGuiConsole::getCommandSuggestions(c
 	return suggestions;
 }
 
+std::vector<ILog::ConsoleShortcut> ILog::ImGuiConsole::readlineShortcuts()
+{
+	std::vector<ConsoleShortcut> shortcuts;
+	shortcuts.reserve(std::size(editBindings) + std::size(searchBindings) - 1);
+	for (const auto& binding : editBindings)
+		shortcuts.push_back(binding.help);
+	for (const auto& binding : std::span{searchBindings}.subspan(1))
+		shortcuts.push_back(binding.help);
+	return shortcuts;
+}
+
 void ILog::ImGuiConsole::display(bool* bInteractingWithTextbox) const noexcept
+{
+	display(ConsoleOptions{}, bInteractingWithTextbox);
+}
+
+void ILog::ImGuiConsole::display(ConsoleOptions options, bool* bInteractingWithTextbox) const noexcept
 {
 	auto& logger = LoggerInternal::get();
 	for (const auto& a : logger.messageLog)
@@ -369,22 +609,62 @@ void ILog::ImGuiConsole::display(bool* bInteractingWithTextbox) const noexcept
 	}
 
 	static std::string command;
-	if (console_completion.focusInput)
+	const auto inputId = ImGui::GetID("##Input");
+	auto input = options.readline ? prompt_input(inputId) : PromptInput{};
+	if ((options.focusPrompt || !options.readline) && history_search.active)
+	{
+		if (ImGui::GetActiveID() == inputId) input.action = PromptAction::cancel_search;
+		else
+		{
+			command = history_search.draft;
+			history_search = {};
+		}
+	}
+	if (console_completion.focusInput || (options.focusPrompt && ImGui::GetActiveID() != inputId))
 		ImGui::SetKeyboardFocusHere();
 	const bool wasBrowsing = console_completion.browsing;
-	ImGui::SetNextItemShortcut(ImGuiMod_Ctrl | ImGuiKey_Space);
+	if (!history_search.active)
+		ImGui::SetNextItemShortcut(ImGuiMod_Ctrl | ImGuiKey_Space);
+	ImGuiInputTextFlags inputFlags = ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackHistory |
+	                                ImGuiInputTextFlags_CallbackCompletion | ImGuiInputTextFlags_CallbackAlways;
+	if (input.key != ImGuiKey_None && ImGui::GetIO().KeyMods == ImGuiMod_Alt)
+		inputFlags |= ImGuiInputTextFlags_CallbackCharFilter;
+	// InputText claims some keys again when it runs. Mask the accepted press while it handles native edits.
+	auto* keyData = input.key == ImGuiKey_None ? nullptr : ImGui::GetKeyData(input.key);
+	if (keyData) keyData->Down = false;
 	const bool entered = ImGui::InputTextWithHint(
 	        "##Input",
-	        "Command or help <command>",
-	        &command,
-	        ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackHistory |
-	            ImGuiInputTextFlags_CallbackCompletion | ImGuiInputTextFlags_CallbackAlways,
-	        console_input_callback);
+	        history_search.active ? "Search command history" : "Command or help <command>",
+	        &command, inputFlags, console_input_callback, &input.action);
+	if (keyData)
+	{
+		keyData->Down = true;
+		ImGui::SetKeyOwner(input.key, inputId, ImGuiInputFlags_LockThisFrame);
+	}
 	const bool inputActive = ImGui::IsItemActive();
 	if (inputActive)
 		console_completion.focusInput = false;
 	if (entered)
 		ImGui::SetKeyboardFocusHere(-1);
+	if (history_search.active && !inputActive && !entered)
+	{
+		command = history_search.draft;
+		history_search = {};
+	}
+	if (history_search.active)
+	{
+		const auto& commands = console_command_history.commands;
+		const bool found = history_search.match < commands.size();
+		if (!entered || !found)
+		{
+			ImGui::TextWrapped("%s", found ? commands[history_search.match].c_str() : "No matching commands in history");
+			ImGui::TextWrapped("Ctrl+R older match  |  Right edit  |  Enter run  |  Ctrl+G or Esc cancel");
+			ImGui::SetScrollHereY(1.0f);
+			return;
+		}
+		command = commands[history_search.match];
+		history_search = {};
+	}
 	ImGui::SameLine();
 	const bool sent = ImGui::Button("Send##consoleCommand");
 	ImGui::SameLine();
@@ -410,7 +690,7 @@ void ILog::ImGuiConsole::display(bool* bInteractingWithTextbox) const noexcept
 		if (console_completion.visible)
 			display_suggestions(inputActive || console_completion.focusInput);
 	}
-	if ((!wasBrowsing && console_completion.browsing) || ImGui::GetScrollY() >= ImGui::GetScrollMaxY())
+	if (options.focusPrompt || (!wasBrowsing && console_completion.browsing) || ImGui::GetScrollY() >= ImGui::GetScrollMaxY())
 		ImGui::SetScrollHereY(1.0f);
 }
 

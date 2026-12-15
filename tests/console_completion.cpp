@@ -27,6 +27,14 @@ public:
         io.DisplaySize = ImVec2(1200, 900);
         io.DeltaTime = 1.0f / 60.0f;
         io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+        auto& platform = ImGui::GetPlatformIO();
+        platform.Platform_ClipboardUserData = &clipboard;
+        platform.Platform_GetClipboardTextFn = [](ImGuiContext* context) {
+            return static_cast<std::string*>(context->PlatformIO.Platform_ClipboardUserData)->c_str();
+        };
+        platform.Platform_SetClipboardTextFn = [](ImGuiContext* context, const char* text) {
+            *static_cast<std::string*>(context->PlatformIO.Platform_ClipboardUserData) = text;
+        };
         unsigned char* pixels;
         int width, height;
         io.Fonts->GetTexDataAsRGBA32(&pixels, &width, &height);
@@ -45,9 +53,13 @@ public:
         ImGui::Begin("Console completion test", nullptr, ImGuiWindowFlags_NoSavedSettings);
         inputId = ImGui::GetID("##Input");
         const auto commandsId = ImGui::GetID("Commands##consoleCommands");
-        if (focus)
-            ImGui::SetKeyboardFocusHere();
-        console.display(&submitted);
+        if (readline)
+            console.display({.readline = true, .focusPrompt = focus}, &submitted);
+        else
+        {
+            if (focus) ImGui::SetKeyboardFocusHere();
+            console.display(&submitted);
+        }
         if (ImGui::GetItemID() == commandsId)
             commandsRect = {ImGui::GetItemRectMin(), ImGui::GetItemRectMax()};
         ImGui::End();
@@ -62,14 +74,24 @@ public:
         frame();
     }
 
-    void control(ImGuiKey key)
+    void chord(ImGuiKeyChord modifiers, ImGuiKey key, const char* characters = nullptr)
     {
-        ImGui::GetIO().AddKeyEvent(ImGuiMod_Ctrl, true);
+        auto& io = ImGui::GetIO();
+        for (auto modifier : {ImGuiMod_Ctrl, ImGuiMod_Alt, ImGuiMod_Shift})
+            if (modifiers & modifier) io.AddKeyEvent(modifier, true);
         frame();
-        this->key(key);
-        ImGui::GetIO().AddKeyEvent(ImGuiMod_Ctrl, false);
+        io.AddKeyEvent(key, true);
+        if (characters) io.AddInputCharactersUTF8(characters);
+        frame();
+        io.AddKeyEvent(key, false);
+        frame();
+        for (auto modifier : {ImGuiMod_Ctrl, ImGuiMod_Alt, ImGuiMod_Shift})
+            if (modifiers & modifier) io.AddKeyEvent(modifier, false);
         frame();
     }
+
+    void control(ImGuiKey key) { chord(ImGuiMod_Ctrl, key); }
+    void alt(ImGuiKey key, const char* characters = nullptr) { chord(ImGuiMod_Alt, key, characters); }
 
     void type(const char* text)
     {
@@ -89,6 +111,16 @@ public:
         auto* state = ImGui::GetInputTextState(inputId);
         check(state != nullptr, "input state exists");
         return state->TextA.Data ? state->TextA.Data : "";
+    }
+
+    int cursor() const { return ImGui::GetInputTextState(inputId)->GetCursorPos(); }
+
+    void enableReadline()
+    {
+        readline = true;
+        focusWindowOnly();
+        frame(true);
+        frame();
     }
 
     ImGuiWindow* suggestions() const
@@ -157,6 +189,8 @@ private:
     }
 
     ILog::ImGuiConsole console;
+    bool readline{false};
+    std::string clipboard;
     ImGuiID inputId{0};
     ImRect commandsRect{};
 };
@@ -333,5 +367,93 @@ int main()
     ImGuiConsole::addCommand({"view console", "specific command", [&](const std::string&) { executions += 10; }});
     ImGuiConsole::executeCommand("view console show");
     check(executions == 12, "longest registered command wins on a token boundary");
-    std::cout << "Console completion and headless keyboard/mouse checks passed.\n";
+
+    ui.replace("");
+    ui.enableReadline();
+    check(ui.inputActive(), "explicit focus request activates the Readline prompt");
+    ui.control(ImGuiKey_Space);
+    check(ui.suggestions() != nullptr, "Ctrl+Space opens command discovery in Readline mode");
+    ui.type("pla");
+    ui.key(ImGuiKey_Tab);
+    check(ui.text() == "playback ", "Tab completes in Readline mode");
+    ui.type("play");
+    ui.key(ImGuiKey_Enter);
+    check(executions == 13 && executed == "playback play" && ui.inputActive() && ui.text().empty(),
+          "Readline submission runs the command and refocuses the cleared prompt");
+
+    ui.type("one two three");
+    ui.alt(ImGuiKey_B, "b");
+    check(ui.cursor() == 8 && ui.text() == "one two three", "Alt+B moves a word without inserting its letter");
+    ui.alt(ImGuiKey_LeftArrow);
+    check(ui.cursor() == 4, "Alt+Left moves backward by one word");
+    ui.alt(ImGuiKey_F, "f");
+    check(ui.cursor() == 7 && ui.text() == "one two three", "Alt+F moves to the end of the word");
+    ui.alt(ImGuiKey_RightArrow);
+    check(ui.cursor() == 13, "Alt+Right moves forward by one word");
+    ui.alt(ImGuiKey_Backspace);
+    check(ui.text() == "one two ", "Alt+Backspace cuts the previous word");
+    ui.control(ImGuiKey_Y);
+    check(ui.text() == "one two three", "Ctrl+Y yanks the previous cut");
+    ui.control(ImGuiKey_A);
+    ui.alt(ImGuiKey_D, "d");
+    check(ui.text() == " two three", "Alt+D at the start of the line cuts the next word");
+    ui.control(ImGuiKey_Z);
+    check(ui.text() == "one two three", "native Ctrl+Z undoes the Readline cut");
+    ui.chord(ImGuiMod_Ctrl | ImGuiMod_Shift, ImGuiKey_Z);
+    check(ui.text() == " two three", "native Ctrl+Shift+Z redoes the Readline cut");
+    ui.control(ImGuiKey_E);
+    ui.control(ImGuiKey_U);
+    ui.chord(ImGuiMod_Ctrl | ImGuiMod_Alt, ImGuiKey_B, "\xc3\xa9");
+    ui.type("\xe6\xbc\xa2");
+    check(ui.text() == "\xc3\xa9\xe6\xbc\xa2", "AltGr and ordinary UTF-8 input work in Readline mode");
+    ui.control(ImGuiKey_B);
+    check(ui.cursor() == 2, "Ctrl+B moves across a complete UTF-8 character");
+    ui.control(ImGuiKey_H);
+    check(ui.text() == "\xe6\xbc\xa2", "Ctrl+H deletes a complete UTF-8 character on the left");
+    ui.control(ImGuiKey_D);
+    check(ui.text().empty(), "Ctrl+D deletes a complete UTF-8 character on the right");
+
+    ui.type("clip");
+    ui.chord(ImGuiMod_Shift, ImGuiKey_Home);
+    ui.control(ImGuiKey_C);
+    ui.control(ImGuiKey_X);
+    check(ui.text().empty(), "native cut works on a selected range in Readline mode");
+    ui.control(ImGuiKey_V);
+    check(ui.text() == "clip", "native paste works in Readline mode");
+    ui.control(ImGuiKey_P);
+    check(ui.text() == "playback play", "Ctrl+P recalls the latest command");
+    ui.control(ImGuiKey_N);
+    check(ui.text() == "clip", "Ctrl+N restores the draft");
+
+    ui.control(ImGuiKey_B);
+    ui.control(ImGuiKey_R);
+    ui.type("no match here");
+    ui.key(ImGuiKey_Enter);
+    check(executions == 13 && ui.inputActive(), "Enter on an unmatched search leaves the search focused");
+    ui.control(ImGuiKey_G);
+    check(ui.text() == "clip" && ui.cursor() == 3, "Ctrl+G restores the draft and cursor after a failed search");
+    ui.control(ImGuiKey_R);
+    ui.type("playback");
+    ui.control(ImGuiKey_R);
+    ui.key(ImGuiKey_RightArrow);
+    check(ui.text() == "playback pause" && executions == 13, "Ctrl+R steps to an older match and Right loads it for editing");
+    ui.control(ImGuiKey_R);
+    ui.type("playback");
+    ui.key(ImGuiKey_Enter);
+    check(executions == 14 && executed == "playback play" && ui.inputActive(), "Enter runs the latest matching history command");
+
+    ui.type("unsent draft");
+    ui.control(ImGuiKey_R);
+    ui.type("playback");
+    ui.key(ImGuiKey_Escape);
+    check(ui.inputActive() && ui.text() == "unsent draft", "Escape cancels search and keeps the prompt focused");
+    ui.control(ImGuiKey_R);
+    ui.type("playback");
+    ui.focusWindowOnly();
+    ui.alt(ImGuiKey_D);
+    check(!ui.inputActive(), "an Alt edit does not activate an unfocused prompt");
+    ui.frame(true);
+    ui.frame();
+    check(ui.inputActive() && ui.text() == "unsent draft", "focus loss cancels search and keeps the unsent draft");
+    std::cout << "Console completion and Readline keyboard/mouse checks passed.\n";
 }
